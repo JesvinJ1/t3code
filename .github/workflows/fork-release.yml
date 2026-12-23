@@ -8,8 +8,8 @@ name: Fork release (Windows)
 # linked servers, the WSL runtime and database checks see an official version.
 #
 # Schedule: checks pingdotgg/t3code for a new stable release, merges it into
-# `jesvin`, builds and publishes. A merge conflict fails the run and opens an
-# issue instead of publishing anything.
+# `jesvin`, builds and publishes. A conflict or failed build opens an issue
+# and publishes nothing. Upstream's own workflow changes are not merged.
 
 on:
   workflow_dispatch:
@@ -101,27 +101,23 @@ jobs:
           if git merge-base --is-ancestor "refs/upstream-tags/$TAG" HEAD; then
             echo "Branch already contains $TAG."
           else
-            if ! git merge --no-edit -m "Merge upstream $TAG into $BRANCH" "refs/upstream-tags/$TAG"; then
+            # The job token may not push workflow changes, and new upstream
+            # workflows must not start running here, so keep this branch's own.
+            git merge --no-commit --no-ff "refs/upstream-tags/$TAG" || true
+            [[ -f .git/MERGE_HEAD ]] || { echo "::error::The merge did not start."; exit 1; }
+            git rm -rq --cached --ignore-unmatch .github/workflows
+            rm -rf .github/workflows
+            git checkout HEAD -- .github/workflows
+            if [[ -n "$(git ls-files --unmerged)" ]]; then
+              git diff --name-only --diff-filter=U
               git merge --abort || true
               echo "::error::Merging upstream $TAG into $BRANCH conflicts. Resolve it locally and push."
-              echo "conflict=true" >> "$GITHUB_OUTPUT"
               exit 1
             fi
+            git commit -q -m "Merge upstream $TAG into $BRANCH"
             git push origin "HEAD:$BRANCH"
           fi
           echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Report a merge conflict
-        if: failure() && steps.merge.outputs.conflict == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.plan.outputs.tag }}
-        run: |
-          title="Upstream $TAG does not merge cleanly into $BRANCH"
-          if ! gh issue list -R "$GITHUB_REPOSITORY" --state open --search "$title in:title" --json number --jq '.[0].number' | grep -q .; then
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
-              --body "The scheduled fork release could not merge upstream $TAG. Installed copies stay on the current version until the conflict is resolved and pushed to \`$BRANCH\`. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          fi
 
   # The Windows job embeds the Linux CLI archive as the WSL runtime. The
   # official archive for the same version is used unchanged.
@@ -270,3 +266,22 @@ jobs:
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" >/dev/null 2>&1 || true
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$REF" \
             --title "T3 Code $TAG (Jesvin)" --notes "$notes" --latest assets/*
+
+  report_failure:
+    name: Report a failed update
+    needs: [sync, wsl_runtime, build_bundle, desktop_win_x64, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sync.outputs.tag }}
+        run: |
+          set -euo pipefail
+          title="Fork update to ${TAG:-the newest upstream release} failed"
+          open="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 100 --json title --jq '.[].title')"
+          if ! grep -Fxq "$title" <<<"$open"; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+              --body "Nothing was published, so installed copies stay on their current version. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
